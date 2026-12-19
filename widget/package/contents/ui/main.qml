@@ -183,6 +183,14 @@ PlasmoidItem {
         QQC2.ScrollView {
             anchors.fill: parent
             anchors.bottomMargin: errorBar.visible ? errorBar.height : 0
+            QQC2.ScrollBar.vertical: NoteScrollBar {
+                parent: scroller
+                x: scroller.width - width
+                y: scroller.topPadding
+                height: scroller.availableHeight
+            }
+            QQC2.ScrollBar.horizontal.policy: QQC2.ScrollBar.AlwaysOff
+            id: scroller
 
             QQC2.TextArea {
                 id: area
@@ -200,6 +208,8 @@ PlasmoidItem {
                 font.family: inter.status === FontLoader.Ready ? inter.font.family : Kirigami.Theme.defaultFont.family
                 font.pixelSize: 16
                 padding: Kirigami.Units.largeSpacing
+                // Room for the scroll bar, which is drawn over the note's right edge.
+                rightPadding: Kirigami.Units.largeSpacing + 8
                 background: null
                 // Picks up edits made elsewhere (the app, a text editor) when you click back in.
                 // Keeps the cursor where it was when an edit made elsewhere is loaded.
