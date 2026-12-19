@@ -1,0 +1,16 @@
+{
+  "KPlugin": {
+    "Id": "io.github.issamarida.stickynote",
+    "Name": "Sticky Note (never loses text)",
+    "Description": "A sticky note that saves as you type, survives crashes and keeps its text when the widget is removed.",
+    "Icon": "knotes",
+    "Category": "Utilities",
+    "Authors": [{ "Name": "issamarida" }],
+    "Website": "https://github.com/issamarida/sticky-note",
+    "BugReportUrl": "https://github.com/issamarida/sticky-note/issues",
+    "Version": "0.1.0",
+    "License": "MIT"
+  },
+  "KPackageStructure": "Plasma/Applet",
+  "X-Plasma-API-Minimum-Version": "6.0"
+}

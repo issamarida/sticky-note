@@ -50,6 +50,20 @@ Measured on a KDE Plasma (Wayland) laptop with a 2048×1280 screen:
 | macOS | `~/Library/Application Support/sticky-note/notes/` |
 | Windows | `%APPDATA%\sticky-note\notes\` |
 
+## KDE Plasma widget
+
+On KDE Plasma the note also comes as a real desktop widget, like the built-in Sticky Note, for the desktop or a panel.
+
+```sh
+./widget/install.sh
+```
+
+The script needs no sudo. It builds the program into `~/.local/bin/sticky-note` and installs the widget for your user. Then right-click the desktop, choose **Add Widgets** and search for "Sticky Note (never loses text)". Run the script again after pulling to update.
+
+The widget uses the program for every read and save, so it gets the same crash-safe saving as the app, 0.3 s after you stop typing. Each widget keeps its note in `notes/widgets/`. **Removing the widget doesn't delete its note**: the file stays there. If a save fails, a red bar says why and it retries every 2 s. Edits made to the file elsewhere show up when you click back into the widget.
+
+macOS and Windows have no desktop widgets you can type into, so there the app's own window is the note.
+
 ## Keys
 
 Ctrl (⌘ on macOS) plus: Z undo, Shift+Z or Y redo, A select all, C/X/V copy, cut, paste,

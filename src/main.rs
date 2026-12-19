@@ -6,6 +6,7 @@ mod fonts;
 mod note;
 mod render;
 mod storage;
+mod widget;
 
 use cosmic_text::{Action, Buffer, Color, Edit, FontSystem, Metrics, Motion, Shaping, SwashCache};
 use note::Note;
@@ -811,6 +812,10 @@ fn shortcut_letter(event: &KeyEvent) -> Option<char> {
 
 fn main() {
     let started = Instant::now();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|a| a == "widget") {
+        std::process::exit(widget::run(&args[1..]));
+    }
     let event_loop = match EventLoop::<UserEvent>::with_user_event().build() {
         Ok(event_loop) => event_loop,
         Err(err) => {
