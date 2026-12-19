@@ -23,14 +23,25 @@ PlasmoidItem {
     readonly property int partSize: 100000
 
     property string text: ""        // what the note says now
-    property string savedText: ""   // what its file says
+    property string savedText: ""   // what its file says, as the text box shows it
+    property string fingerprint: "" // what the file held when last read or written
     property bool loaded: false     // never save before the file was read: that would wipe it
+    property bool loadFailed: false
     property bool saving: false
     property string error: ""
+    property string notice: ""      // not an error, such as a conflict copy; click to dismiss
     property bool replacing: false  // true while text from the file replaces what's shown
+    property int editCount: 0
     signal replacedFromDisk()
-    readonly property bool dirty: loaded && text !== savedText
+    // A function, not a bound property: a binding can still hold its old value inside a
+    // change handler that runs before it updates, which once skipped the save after a key.
+    function isDirty() {
+        return loaded && text !== savedText
+    }
 
+    // Every command carries this widget's id and a random token: Plasma merges identical
+    // commands, so two widgets must never send the same string.
+    readonly property string token: Plasmoid.id + "-" + Math.random().toString(36).slice(2)
     property int commandCount: 0
     property var pending: ({})
 
@@ -38,17 +49,30 @@ PlasmoidItem {
     switchWidth: Kirigami.Units.gridUnit * 5
     switchHeight: Kirigami.Units.gridUnit * 5
 
-    onTextChanged: if (dirty) saveSoon.restart()
+    onTextChanged: {
+        if (replacing)
+            return
+        editCount += 1
+        if (isDirty())
+            saveSoon.restart()
+    }
     Component.onCompleted: start()
 
     function quote(s) {
         return "'" + s.replace(/'/g, "'\\''") + "'"
     }
 
+    // The text box turns these into plain newlines and spaces; doing it first means opening a
+    // note never counts as a change, so a note is only rewritten when you edit it.
+    function normalize(s) {
+        return s.replace(/\r\n/g, "\n").replace(/[\r\u2028\u2029]/g, "\n").replace(/\u00a0/g, " ")
+    }
+
     function run(args, done) {
         commandCount += 1
-        // The trailing comment makes each command unique, so two equal saves are never merged.
-        const source = "sticky-note widget " + args + " #" + commandCount
+        // ~/.local/bin is where install.sh puts the program, in case it isn't on Plasma's PATH.
+        const source = 'PATH="$PATH:$HOME/.local/bin:$HOME/.cargo/bin" sticky-note widget '
+            + args + " #" + token + "-" + commandCount
         pending[source] = done
         exec.connectSource(source)
     }
@@ -76,50 +100,68 @@ PlasmoidItem {
     }
 
     function load() {
+        const editsAtRequest = editCount
         run("read " + quote(Plasmoid.configuration.notePath), (code, out, err) => {
             if (code !== 0) {
+                loadFailed = true
                 error = failure(code, err, "Couldn't open the note")
                 retry.start()
                 return
             }
-            const onDisk = decodeURIComponent(out.trim())
-            // Take the file's text only when nothing typed here is waiting to be saved.
-            if (!dirty && onDisk !== text) {
+            loadFailed = false
+            error = ""
+            // Typed since this read was asked for, or unsaved text: keep what's shown. The next
+            // save checks the file and keeps any version written elsewhere.
+            if (editCount !== editsAtRequest || saving || isDirty()) {
+                loaded = true
+                return
+            }
+            const reply = out.trim()
+            const space = reply.indexOf(" ")
+            const onDisk = normalize(decodeURIComponent(space < 0 ? "" : reply.slice(space + 1)))
+            fingerprint = space < 0 ? reply : reply.slice(0, space)
+            if (onDisk !== text) {
                 replacing = true
-                savedText = onDisk
                 text = onDisk
+                savedText = text
                 replacing = false
                 replacedFromDisk()
-            } else if (!dirty) {
+            } else {
                 savedText = onDisk
             }
             loaded = true
-            error = ""
         })
     }
 
     function save() {
-        if (!loaded || saving || !dirty)
+        if (!loaded || saving || !isDirty())
             return
-        saving = true
         const snapshot = text
-        const encoded = encodeURIComponent(snapshot).replace(/'/g, "%27")
         const parts = []
-        let at = 0
-        do {
-            let end = Math.min(at + partSize, encoded.length)
-            if (end < encoded.length) {
-                // Never cut a %XX escape in two.
-                const escape = encoded.lastIndexOf("%", end - 1)
-                if (escape > end - 3)
-                    end = escape
-            }
-            parts.push(encoded.slice(at, end))
-            at = end
-        } while (at < encoded.length)
+        try {
+            const encoded = encodeURIComponent(snapshot).replace(/'/g, "%27")
+            let at = 0
+            do {
+                let end = Math.min(at + partSize, encoded.length)
+                if (end < encoded.length) {
+                    // Never cut a %XX escape in two.
+                    const escape = encoded.lastIndexOf("%", end - 1)
+                    if (escape > end - 3)
+                        end = escape
+                }
+                parts.push(encoded.slice(at, end))
+                at = end
+            } while (at < encoded.length)
+        } catch (e) {
+            error = "Not saved: " + e
+            retry.start()
+            return
+        }
 
+        saving = true
         const path = quote(Plasmoid.configuration.notePath)
-        const send = n => run("write " + path + " " + n + " " + parts.length + " '" + parts[n] + "'", (code, out, err) => {
+        const expect = fingerprint || "any"
+        const send = n => run("write " + path + " " + expect + " " + n + " " + parts.length + " '" + parts[n] + "'", (code, out, err) => {
             if (code !== 0) {
                 saving = false
                 error = failure(code, err, "Not saved")
@@ -130,10 +172,19 @@ PlasmoidItem {
                 send(n + 1)
                 return
             }
+            // "saved <fingerprint>" or "conflict <fingerprint> <path of the copy>"
+            const reply = out.trim().split(" ")
+            fingerprint = reply[1] || ""
+            if (reply[0] === "conflict") {
+                const copy = reply.slice(2).join(" ")
+                Plasmoid.configuration.notePath = copy
+                notice = "This note was changed somewhere else, so that version was kept. Yours is now "
+                    + copy.slice(copy.lastIndexOf("/") + 1) + "."
+            }
             saving = false
             savedText = snapshot
             error = ""
-            if (dirty)
+            if (isDirty())
                 saveSoon.restart()
         })
         send(0)
@@ -164,7 +215,7 @@ PlasmoidItem {
     Timer {
         id: retry
         interval: 2000
-        onTriggered: root.loaded ? root.save() : root.start()
+        onTriggered: !root.loaded || root.loadFailed ? root.start() : root.save()
     }
 
     fullRepresentation: Rectangle {
@@ -189,13 +240,25 @@ PlasmoidItem {
                 y: scroller.topPadding
                 height: scroller.availableHeight
             }
-            QQC2.ScrollBar.horizontal.policy: QQC2.ScrollBar.AlwaysOff
             id: scroller
+            QQC2.ScrollBar.horizontal.policy: QQC2.ScrollBar.AlwaysOff
 
             QQC2.TextArea {
                 id: area
                 text: root.text
-                onTextChanged: root.text = text
+                // Until the box is set up, any change is its own clean-up of the text (line
+                // endings), not typing, so it must not count as an edit.
+                property bool ready: false
+                onTextChanged: if (ready) root.text = text
+                Component.onCompleted: {
+                    if (text !== root.text && !root.isDirty()) {
+                        root.replacing = true
+                        root.text = text
+                        root.savedText = text
+                        root.replacing = false
+                    }
+                    ready = true
+                }
                 textFormat: TextEdit.PlainText
                 wrapMode: TextEdit.Wrap
                 readOnly: !root.loaded
@@ -211,7 +274,6 @@ PlasmoidItem {
                 // Room for the scroll bar, which is drawn over the note's right edge.
                 rightPadding: Kirigami.Units.largeSpacing + 8
                 background: null
-                // Picks up edits made elsewhere (the app, a text editor) when you click back in.
                 // Keeps the cursor where it was when an edit made elsewhere is loaded.
                 property int lastCursor: 0
                 onCursorPositionChanged: if (!root.replacing) lastCursor = cursorPosition
@@ -221,28 +283,35 @@ PlasmoidItem {
                         area.cursorPosition = Math.min(area.lastCursor, area.length)
                     }
                 }
-                onActiveFocusChanged: if (activeFocus && root.loaded && !root.dirty && !root.saving) root.load()
+                // Picks up edits made elsewhere (a text editor, a sync tool) when you click back in.
+                onActiveFocusChanged: if (activeFocus && root.loaded && !root.isDirty() && !root.saving) root.load()
             }
         }
 
         Rectangle {
             id: errorBar
-            visible: root.error !== ""
+            visible: root.error !== "" || root.notice !== ""
             anchors.left: parent.left
             anchors.right: parent.right
             anchors.bottom: parent.bottom
             height: errorLabel.implicitHeight + Kirigami.Units.smallSpacing * 2
-            color: "#c62828"
+            color: root.error !== "" ? "#c62828" : "#5d5a3c"
             radius: Kirigami.Units.cornerRadius
 
             QQC2.Label {
                 id: errorLabel
                 anchors.fill: parent
                 anchors.margins: Kirigami.Units.smallSpacing
-                text: root.error
+                text: root.error !== "" ? root.error : root.notice
                 color: "#ffffff"
                 wrapMode: Text.Wrap
                 verticalAlignment: Text.AlignVCenter
+            }
+
+            MouseArea {
+                anchors.fill: parent
+                enabled: root.error === ""
+                onClicked: root.notice = ""
             }
         }
     }

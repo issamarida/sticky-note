@@ -7,30 +7,45 @@
 //! 128 KiB on Linux, so a long note arrives in numbered parts that are joined before the note is
 //! replaced.
 //!
+//! Every save says what the widget last saw in the file (`<len>:<hash>`, a fingerprint), so a
+//! save never replaces a version written elsewhere: that one is kept, and the widget's text goes
+//! to a conflict copy instead.
+//!
 //! Commands, each exiting 0 on success and printing the reason on stderr otherwise:
 //! - `widget new`: makes an empty note for a new widget and prints its path.
-//! - `widget read <path>`: prints the note, percent-encoded.
-//! - `widget write <path> <part> <parts> <encoded>`: saves part `part` of `parts` (counted from 0);
-//!   the note is replaced once the last part arrives.
+//! - `widget read <path>`: prints `<fingerprint> <text, percent-encoded>`. A missing file is an
+//!   error, never an empty note, so a moved or unmounted note can't blank the widget.
+//! - `widget write <path> <fingerprint|any> <part> <parts> <encoded>`: saves part `part` of
+//!   `parts` (counted from 0). After the last part it prints `saved <fingerprint>`, or
+//!   `conflict <fingerprint> <path of the copy>` when the file had changed elsewhere.
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-use crate::storage;
+use crate::storage::{self, Expect, Fingerprint, Written};
 
 /// Runs a widget command and returns the process exit code.
 pub fn run(args: &[String]) -> i32 {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let result = match args.as_slice() {
         ["new"] => new_note(&storage::notes_dir()).map(|path| println!("{}", path.display())),
-        ["read", path] => read(Path::new(path)).map(|text| print!("{text}")),
-        ["write", path, part, parts, encoded] => match (part.parse(), parts.parse()) {
-            (Ok(part), Ok(parts)) => write_part(Path::new(path), part, parts, encoded),
-            _ => Err(invalid("part numbers must be whole numbers")),
-        },
+        ["read", path] => read(Path::new(path)).map(|out| print!("{out}")),
+        ["write", path, expect, part, parts, encoded] => {
+            match (parse_expect(expect), part.parse(), parts.parse()) {
+                (Some(expect), Ok(part), Ok(parts)) => {
+                    write_part(Path::new(path), expect, part, parts, encoded).map(|done| {
+                        if let Some(out) = done {
+                            println!("{out}");
+                        }
+                    })
+                }
+                _ => Err(invalid("bad fingerprint or part numbers")),
+            }
+        }
         _ => Err(invalid(
-            "usage: sticky-note widget new | read <path> | write <path> <part> <parts> <text>",
+            "usage: sticky-note widget new | read <path> | \
+             write <path> <fingerprint|any> <part> <parts> <text>",
         )),
     };
     match result {
@@ -66,17 +81,45 @@ fn new_note(notes: &Path) -> io::Result<PathBuf> {
 
 fn read(path: &Path) -> io::Result<String> {
     check_note_path(path)?;
-    Ok(encode(&storage::load_text(path)?))
+    match storage::load(path)? {
+        (text, Expect::Content(fp)) => Ok(format!("{} {}", show(fp), encode(&text))),
+        _ => Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("the note's file is missing: {}", path.display()),
+        )),
+    }
 }
 
-fn write_part(path: &Path, part: usize, parts: usize, encoded: &str) -> io::Result<()> {
+fn show(fp: Fingerprint) -> String {
+    format!("{}:{:08x}", fp.len, fp.hash)
+}
+
+fn parse_expect(text: &str) -> Option<Expect> {
+    if text == "any" {
+        return Some(Expect::Anything);
+    }
+    let (len, hash) = text.split_once(':')?;
+    Some(Expect::Content(Fingerprint {
+        len: len.parse().ok()?,
+        hash: u32::from_str_radix(hash, 16).ok()?,
+    }))
+}
+
+/// Takes one part; after the last one, saves and returns what to print.
+fn write_part(
+    path: &Path,
+    expect: Expect,
+    part: usize,
+    parts: usize,
+    encoded: &str,
+) -> io::Result<Option<String>> {
     check_note_path(path)?;
     if parts == 0 || part >= parts {
         return Err(invalid("part is out of range"));
     }
     let bytes = decode(encoded)?;
     if parts == 1 {
-        return save(path, bytes);
+        return save(path, bytes, expect).map(Some);
     }
 
     let staging = staging_path(path);
@@ -89,18 +132,24 @@ fn write_part(path: &Path, part: usize, parts: usize, encoded: &str) -> io::Resu
     file.write_all(&bytes)?;
     drop(file);
     if part + 1 < parts {
-        return Ok(());
+        return Ok(None);
     }
     let all = fs::read(&staging)?;
-    let result = save(path, all);
+    let result = save(path, all, expect);
     let _ = fs::remove_file(&staging);
-    result
+    result.map(Some)
 }
 
-/// Replaces the note, refusing anything that isn't valid text so a garbled save can't replace it.
-fn save(path: &Path, bytes: Vec<u8>) -> io::Result<()> {
+/// Replaces the note, refusing anything that isn't valid text so a garbled save can't replace
+/// it, and never replacing a version written elsewhere.
+fn save(path: &Path, bytes: Vec<u8>, expect: Expect) -> io::Result<String> {
     let text = String::from_utf8(bytes).map_err(|_| invalid("the text arrived garbled"))?;
-    storage::write_atomic(path, text.as_bytes())
+    Ok(
+        match storage::write_checked(path, text.as_bytes(), expect)? {
+            Written::Saved(fp) => format!("saved {}", show(fp)),
+            Written::ConflictCopy(copy, fp) => format!("conflict {} {}", show(fp), copy.display()),
+        },
+    )
 }
 
 fn staging_path(path: &Path) -> PathBuf {
@@ -196,13 +245,40 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), b"");
     }
 
+    fn split_read(out: &str) -> (Expect, Vec<u8>) {
+        let (fp, text) = out.split_once(' ').unwrap();
+        (parse_expect(fp).unwrap(), decode(text).unwrap())
+    }
+
     #[test]
     fn single_part_write_then_read() {
         let dir = temp_dir("single");
         let path = dir.join("n.md");
-        write_part(&path, 0, 1, &encode(SAMPLE)).unwrap();
+        fs::write(&path, "").unwrap();
+        let (expect, text) = split_read(&read(&path).unwrap());
+        assert!(text.is_empty());
+        let out = write_part(&path, expect, 0, 1, &encode(SAMPLE))
+            .unwrap()
+            .unwrap();
+        assert!(out.starts_with("saved "), "{out}");
         assert_eq!(fs::read_to_string(&path).unwrap(), SAMPLE);
-        assert_eq!(decode(&read(&path).unwrap()).unwrap(), SAMPLE.as_bytes());
+        let (expect, text) = split_read(&read(&path).unwrap());
+        assert_eq!(text, SAMPLE.as_bytes());
+        // The fingerprint printed after saving is the one the next read reports.
+        assert_eq!(out, format!("saved {}", show_expect(expect)));
+    }
+
+    fn show_expect(expect: Expect) -> String {
+        match expect {
+            Expect::Content(fp) => show(fp),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_missing_note_is_an_error_not_an_empty_note() {
+        let dir = temp_dir("missing");
+        assert!(read(&dir.join("gone.md")).is_err());
     }
 
     #[test]
@@ -210,14 +286,31 @@ mod tests {
         let dir = temp_dir("parts");
         let path = dir.join("n.md");
         fs::write(&path, "old").unwrap();
+        let (expect, _) = split_read(&read(&path).unwrap());
         // Split mid-character: parts carry bytes and are joined before the UTF-8 check.
         let encoded = encode("héllo wörld");
         let (a, b) = encoded.split_at(encoded.find("%B6").unwrap());
-        write_part(&path, 0, 2, a).unwrap();
+        assert_eq!(write_part(&path, expect, 0, 2, a).unwrap(), None);
         assert_eq!(fs::read_to_string(&path).unwrap(), "old");
-        write_part(&path, 1, 2, b).unwrap();
+        assert!(write_part(&path, expect, 1, 2, b).unwrap().is_some());
         assert_eq!(fs::read_to_string(&path).unwrap(), "héllo wörld");
         assert!(!staging_path(&path).exists());
+    }
+
+    #[test]
+    fn an_edit_made_elsewhere_is_kept_and_the_widget_text_goes_to_a_copy() {
+        let dir = temp_dir("conflict");
+        let path = dir.join("n.md");
+        fs::write(&path, "seen by the widget").unwrap();
+        let (expect, _) = split_read(&read(&path).unwrap());
+        fs::write(&path, "edited in another app").unwrap();
+        let out = write_part(&path, expect, 0, 1, "typed%20in%20widget")
+            .unwrap()
+            .unwrap();
+        let rest = out.strip_prefix("conflict ").expect(&out);
+        let (_, copy) = rest.split_once(' ').unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "edited in another app");
+        assert_eq!(fs::read_to_string(copy).unwrap(), "typed in widget");
     }
 
     #[test]
@@ -225,7 +318,7 @@ mod tests {
         let dir = temp_dir("garbled");
         let path = dir.join("n.md");
         fs::write(&path, "keep me").unwrap();
-        assert!(write_part(&path, 0, 1, "%FF%FE").is_err());
+        assert!(write_part(&path, Expect::Anything, 0, 1, "%FF%FE").is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), "keep me");
     }
 
@@ -234,8 +327,22 @@ mod tests {
         let dir = temp_dir("paths");
         let other = dir.join("config.toml");
         fs::write(&other, "x").unwrap();
-        assert!(write_part(&other, 0, 1, "y").is_err());
+        assert!(write_part(&other, Expect::Anything, 0, 1, "y").is_err());
         assert!(read(&other).is_err());
         assert_eq!(fs::read_to_string(&other).unwrap(), "x");
+    }
+
+    #[test]
+    fn fingerprints_parse() {
+        assert_eq!(parse_expect("any"), Some(Expect::Anything));
+        assert_eq!(
+            parse_expect("5:0a0b0c0d"),
+            Some(Expect::Content(Fingerprint {
+                len: 5,
+                hash: 0x0a0b0c0d
+            }))
+        );
+        assert_eq!(parse_expect("5"), None);
+        assert_eq!(parse_expect("x:1"), None);
     }
 }
